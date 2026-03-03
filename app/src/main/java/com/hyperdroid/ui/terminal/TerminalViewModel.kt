@@ -41,7 +41,7 @@ class TerminalViewModel @Inject constructor(
         private const val SSH_PASSWORD = "hyperdroid"
         private const val SSH_CONNECT_TIMEOUT = 10_000
         private const val SSH_RETRY_DELAY = 3_000L
-        private const val SSH_MAX_RETRIES = 20 // ~60 seconds total
+        private const val SSH_MAX_RETRIES = 60 // ~3 minutes total
     }
 
     private val vmId: String = checkNotNull(savedStateHandle["vmId"])
@@ -52,10 +52,21 @@ class TerminalViewModel @Inject constructor(
         val vmIp: String? = null,
         val outputLines: List<String> = emptyList(),
         val isConnected: Boolean = false,
-        val connectionMode: ConnectionMode = ConnectionMode.NONE
+        val connectionMode: ConnectionMode = ConnectionMode.NONE,
+        val startupDiagnostics: StartupDiagnostics = StartupDiagnostics()
     )
 
     enum class ConnectionMode { NONE, CONSOLE, SSH }
+    enum class DiagnosticStep { PENDING, OK, FAILED }
+
+    data class StartupDiagnostics(
+        val vmRuntimeStatus: VMStatus = VMStatus.STOPPED,
+        val hostTapIp: String? = null,
+        val ipDiscovery: DiagnosticStep = DiagnosticStep.PENDING,
+        val ssh: DiagnosticStep = DiagnosticStep.PENDING,
+        val attempt: Int = 0,
+        val detail: String? = null
+    )
 
     private val _uiState = MutableStateFlow(TerminalUiState())
     val uiState: StateFlow<TerminalUiState> = _uiState.asStateFlow()
@@ -80,8 +91,17 @@ class TerminalViewModel @Inject constructor(
     private fun loadVMInfo() {
         viewModelScope.launch {
             vmRepository.getVMById(vmId)?.let { vm ->
+                val runtimeStatus = vmEngine.getVMStatus(vmId)
+                val effectiveStatus = if (runtimeStatus != VMStatus.STOPPED) runtimeStatus else vm.status
                 _uiState.update {
-                    it.copy(vmName = vm.name, vmStatus = vm.status)
+                    it.copy(
+                        vmName = vm.name,
+                        vmStatus = effectiveStatus,
+                        startupDiagnostics = it.startupDiagnostics.copy(
+                            vmRuntimeStatus = effectiveStatus,
+                            hostTapIp = vmEngine.getHostAvfIp()
+                        )
+                    )
                 }
             }
         }
@@ -89,8 +109,24 @@ class TerminalViewModel @Inject constructor(
 
     private fun connect() {
         viewModelScope.launch(Dispatchers.IO) {
+            refreshRuntimeDiagnostics(
+                attempt = 0,
+                ipDiscovery = DiagnosticStep.PENDING,
+                ssh = DiagnosticStep.PENDING,
+                detail = "Trying console connection"
+            )
+
             // Try console first (works on debuggable builds)
-            if (tryConsoleConnect()) return@launch
+            if (tryConsoleConnect()) {
+                _uiState.update {
+                    it.copy(
+                        startupDiagnostics = it.startupDiagnostics.copy(
+                            detail = "Connected through VM console"
+                        )
+                    )
+                }
+                return@launch
+            }
 
             // Fall back to SSH
             appendLine("[Console not available on this device, connecting via SSH...]")
@@ -101,11 +137,16 @@ class TerminalViewModel @Inject constructor(
     private fun tryConsoleConnect(): Boolean {
         try {
             consoleOutputPfd = vmEngine.getConsoleOutput(vmId)
-            if (consoleOutputPfd == null) return false
+            if (consoleOutputPfd == null) {
+                Log.d(TAG, "Console output unavailable for VM $vmId")
+                return false
+            }
 
             try {
                 consoleInputPfd = vmEngine.getConsoleInput(vmId)
-            } catch (_: Exception) { }
+            } catch (e: Exception) {
+                Log.d(TAG, "Console input lookup failed for VM $vmId: ${e.message}")
+            }
 
             _uiState.update { it.copy(isConnected = true, connectionMode = ConnectionMode.CONSOLE) }
             consoleInputPfd?.let {
@@ -114,14 +155,17 @@ class TerminalViewModel @Inject constructor(
                 )
             }
             if (consoleWriter == null) {
+                Log.d(TAG, "Console input unavailable for VM $vmId, falling back to SSH")
                 // Have output but no input — not fully usable, try SSH instead
                 try { consoleOutputPfd?.close() } catch (_: Exception) {}
                 consoleOutputPfd = null
                 return false
             }
             startConsoleReading()
+            Log.i(TAG, "Connected to VM console for $vmId")
             return true
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.d(TAG, "Console connection failed for VM $vmId: ${e.message}")
             return false
         }
     }
@@ -148,10 +192,41 @@ class TerminalViewModel @Inject constructor(
     private suspend fun connectSSH() {
         // Wait for VM to get an IP and SSH to be ready
         var vmIp: String? = null
+
+        refreshRuntimeDiagnostics(
+            attempt = 0,
+            ipDiscovery = DiagnosticStep.PENDING,
+            ssh = DiagnosticStep.PENDING,
+            detail = "Waiting for VM network on avf_tap_fixed"
+        )
+
         for (attempt in 1..SSH_MAX_RETRIES) {
+            val vmStatus = refreshRuntimeDiagnostics(attempt = attempt)
+            if (vmStatus == VMStatus.STOPPED || vmStatus == VMStatus.ERROR) {
+                appendLine("[VM is $vmStatus - cannot continue SSH connection]")
+                _uiState.update {
+                    it.copy(
+                        startupDiagnostics = it.startupDiagnostics.copy(
+                            ipDiscovery = DiagnosticStep.FAILED,
+                            ssh = DiagnosticStep.FAILED,
+                            detail = "VM status is $vmStatus"
+                        )
+                    )
+                }
+                return
+            }
+
             vmIp = vmEngine.discoverVMIp()
             if (vmIp != null) {
-                _uiState.update { it.copy(vmIp = vmIp) }
+                _uiState.update {
+                    it.copy(
+                        vmIp = vmIp,
+                        startupDiagnostics = it.startupDiagnostics.copy(
+                            ipDiscovery = DiagnosticStep.OK,
+                            detail = "Discovered VM IP: $vmIp"
+                        )
+                    )
+                }
                 appendLine("[VM IP: $vmIp]")
 
                 // Try SSH connection
@@ -172,7 +247,16 @@ class TerminalViewModel @Inject constructor(
 
                     channel.connect(SSH_CONNECT_TIMEOUT)
 
-                    _uiState.update { it.copy(isConnected = true, connectionMode = ConnectionMode.SSH) }
+                    _uiState.update {
+                        it.copy(
+                            isConnected = true,
+                            connectionMode = ConnectionMode.SSH,
+                            startupDiagnostics = it.startupDiagnostics.copy(
+                                ssh = DiagnosticStep.OK,
+                                detail = "SSH connected to $vmIp"
+                            )
+                        )
+                    }
                     appendLine("[Connected via SSH to $vmIp]")
                     Log.i(TAG, "SSH connected to $vmIp")
 
@@ -180,14 +264,30 @@ class TerminalViewModel @Inject constructor(
                     return
                 } catch (e: Exception) {
                     Log.d(TAG, "SSH attempt $attempt failed: ${e.message}")
+                    _uiState.update {
+                        it.copy(
+                            startupDiagnostics = it.startupDiagnostics.copy(
+                                ssh = DiagnosticStep.PENDING,
+                                detail = "SSH attempt $attempt failed: ${shortMessage(e.message)}"
+                            )
+                        )
+                    }
                     if (attempt < SSH_MAX_RETRIES) {
                         appendLine("[SSH connecting... (attempt $attempt)]")
                     }
                 }
             } else {
+                _uiState.update {
+                    it.copy(
+                        startupDiagnostics = it.startupDiagnostics.copy(
+                            ipDiscovery = DiagnosticStep.PENDING,
+                            detail = "No VM IP yet (attempt $attempt)"
+                        )
+                    )
+                }
                 if (attempt == 1) {
                     appendLine("[Waiting for VM network...]")
-                } else if (attempt % 5 == 0) {
+                } else if (attempt % 10 == 0) {
                     appendLine("[Still waiting for VM network... (attempt $attempt)]")
                 }
             }
@@ -197,8 +297,26 @@ class TerminalViewModel @Inject constructor(
         appendLine("[Failed to connect via SSH after ${SSH_MAX_RETRIES} attempts]")
         if (vmIp != null) {
             appendLine("[VM IP: $vmIp — SSH may not be available yet]")
+            _uiState.update {
+                it.copy(
+                    startupDiagnostics = it.startupDiagnostics.copy(
+                        ipDiscovery = DiagnosticStep.OK,
+                        ssh = DiagnosticStep.FAILED,
+                        detail = "VM reachable at $vmIp but SSH did not come up"
+                    )
+                )
+            }
         } else {
             appendLine("[Could not discover VM IP address]")
+            _uiState.update {
+                it.copy(
+                    startupDiagnostics = it.startupDiagnostics.copy(
+                        ipDiscovery = DiagnosticStep.FAILED,
+                        ssh = DiagnosticStep.FAILED,
+                        detail = "Could not discover VM IP address"
+                    )
+                )
+            }
         }
     }
 
@@ -308,6 +426,39 @@ class TerminalViewModel @Inject constructor(
             }
             state.copy(outputLines = lines)
         }
+    }
+
+    private suspend fun refreshRuntimeDiagnostics(
+        attempt: Int? = null,
+        ipDiscovery: DiagnosticStep? = null,
+        ssh: DiagnosticStep? = null,
+        detail: String? = null
+    ): VMStatus {
+        val persistedStatus = vmRepository.getVMById(vmId)?.status ?: VMStatus.STOPPED
+        val runtimeStatus = vmEngine.getVMStatus(vmId)
+        val effectiveStatus = if (runtimeStatus != VMStatus.STOPPED) runtimeStatus else persistedStatus
+        val tapIp = vmEngine.getHostAvfIp()
+
+        _uiState.update { state ->
+            state.copy(
+                vmStatus = effectiveStatus,
+                startupDiagnostics = state.startupDiagnostics.copy(
+                    vmRuntimeStatus = effectiveStatus,
+                    hostTapIp = tapIp,
+                    attempt = attempt ?: state.startupDiagnostics.attempt,
+                    ipDiscovery = ipDiscovery ?: state.startupDiagnostics.ipDiscovery,
+                    ssh = ssh ?: state.startupDiagnostics.ssh,
+                    detail = detail ?: state.startupDiagnostics.detail
+                )
+            )
+        }
+
+        return effectiveStatus
+    }
+
+    private fun shortMessage(message: String?): String {
+        if (message.isNullOrBlank()) return "unknown error"
+        return message.replace('\n', ' ').take(140)
     }
 
     override fun onCleared() {

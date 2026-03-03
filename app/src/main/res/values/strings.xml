@@ -44,6 +44,9 @@
     <string name="create_vm_name_label">VM Name</string>
     <string name="create_vm_name_hint">e.g. My Debian Server</string>
     <string name="create_vm_os_type">Operating System</string>
+    <string name="create_vm_performance_profile">Performance Profile</string>
+    <string name="create_vm_profile_balanced">Balanced</string>
+    <string name="create_vm_profile_llm">LLM Inference</string>
     <string name="create_vm_cpu_cores">CPU Cores: %d</string>
     <string name="create_vm_memory">Memory: %s</string>
     <string name="create_vm_disk_size">Disk Size: %d GB</string>
@@ -62,6 +65,7 @@
     <string name="vm_delete_confirm_message">This will permanently delete \"%s\" and all its data.</string>
     <string name="vm_delete_confirm_yes">Delete</string>
     <string name="vm_delete_confirm_no">Cancel</string>
+    <string name="vm_card_llm_mode">LLM Mode</string>
 
     <!-- Settings -->
     <string name="settings_title">Settings</string>
@@ -69,6 +73,19 @@
     <string name="settings_theme_system">System</string>
     <string name="settings_theme_light">Light</string>
     <string name="settings_theme_dark">Dark</string>
+    <string name="settings_host_llm_bridge">Host LLM Bridge (Experimental)</string>
+    <string name="settings_host_llm_bridge_enable">Enable host inference bridge</string>
+    <string name="settings_host_llm_bridge_running">Bridge running</string>
+    <string name="settings_host_llm_bridge_stopped">Bridge stopped</string>
+    <string name="settings_host_llm_bridge_desc">Proxies VM requests to a host-side OpenAI-compatible endpoint (for example, llama-server in Termux).</string>
+    <string name="settings_host_llm_upstream_url">Upstream URL</string>
+    <string name="settings_host_llm_upstream_token">Upstream bearer token (optional)</string>
+    <string name="settings_host_llm_bridge_token">Bridge bearer token</string>
+    <string name="settings_host_llm_bridge_port">Bridge listen port</string>
+    <string name="settings_host_llm_regenerate_token">Regenerate Token</string>
+    <string name="settings_host_llm_restart_bridge">Restart Bridge</string>
+    <string name="settings_host_llm_restart_hint">Restart bridge after changing URL, port, or tokens.</string>
+    <string name="settings_host_llm_host_ip">AVF host IP: %s</string>
     <string name="settings_rerun_setup">Re-run Setup Wizard</string>
     <string name="settings_about">About</string>
     <string name="settings_version">Version</string>

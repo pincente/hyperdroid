@@ -83,6 +83,9 @@ fun VMCard(
                         "${vmConfig.memoryMB} MB RAM"
                 )
                 SpecLabel(label = "${vmConfig.diskSizeGB} GB")
+                if (vmConfig.llmPerformanceMode) {
+                    SpecLabel(label = stringResource(R.string.vm_card_llm_mode))
+                }
             }
 
             // Error message

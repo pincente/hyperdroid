@@ -26,6 +26,8 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -123,6 +125,8 @@ fun TerminalScreen(
                 .imePadding()
                 .background(Color(0xFF1E1E1E))
         ) {
+            StartupDiagnosticsPanel(uiState = uiState)
+
             // Console output
             LazyColumn(
                 state = listState,
@@ -151,6 +155,109 @@ fun TerminalScreen(
                 enabled = uiState.isConnected
             )
         }
+    }
+}
+
+@Composable
+private fun StartupDiagnosticsPanel(uiState: TerminalViewModel.TerminalUiState) {
+    val diagnostics = uiState.startupDiagnostics
+    val ipSummary = uiState.vmIp ?: when (diagnostics.ipDiscovery) {
+        TerminalViewModel.DiagnosticStep.OK -> "discovered"
+        TerminalViewModel.DiagnosticStep.PENDING -> "searching..."
+        TerminalViewModel.DiagnosticStep.FAILED -> "unresolved"
+    }
+    val sshSummary = when (diagnostics.ssh) {
+        TerminalViewModel.DiagnosticStep.OK -> "connected"
+        TerminalViewModel.DiagnosticStep.PENDING -> "pending"
+        TerminalViewModel.DiagnosticStep.FAILED -> "failed"
+    }
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 8.dp),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF252526))
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Text(
+                text = "Startup Diagnostics",
+                style = MaterialTheme.typography.labelLarge,
+                color = Color(0xFFB0B0B0)
+            )
+            DiagnosticRow(
+                label = "VM",
+                value = diagnostics.vmRuntimeStatus.name,
+                color = when (diagnostics.vmRuntimeStatus) {
+                    VMStatus.RUNNING, VMStatus.STARTING -> Color(0xFF4CAF50)
+                    VMStatus.STOPPED -> Color(0xFFE57373)
+                    VMStatus.ERROR -> Color(0xFFFF5252)
+                    VMStatus.PAUSED -> Color(0xFFFFB74D)
+                }
+            )
+            DiagnosticRow(
+                label = "avf_tap_fixed",
+                value = diagnostics.hostTapIp ?: "not detected",
+                color = if (diagnostics.hostTapIp != null) Color(0xFF4CAF50) else Color(0xFFE57373)
+            )
+            DiagnosticRow(
+                label = "VM IP",
+                value = ipSummary,
+                color = diagnosticColor(diagnostics.ipDiscovery)
+            )
+            DiagnosticRow(
+                label = "SSH",
+                value = "$sshSummary (attempt ${diagnostics.attempt}/60)",
+                color = diagnosticColor(diagnostics.ssh)
+            )
+            diagnostics.detail?.let { detail ->
+                Text(
+                    text = detail,
+                    style = TextStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        color = Color(0xFF8B8B8B)
+                    ),
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticRow(label: String, value: String, color: Color) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = TextStyle(
+                fontFamily = FontFamily.Monospace,
+                fontSize = 12.sp,
+                color = Color(0xFF9E9E9E)
+            )
+        )
+        Text(
+            text = value,
+            style = TextStyle(
+                fontFamily = FontFamily.Monospace,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = color
+            )
+        )
+    }
+}
+
+private fun diagnosticColor(step: TerminalViewModel.DiagnosticStep): Color {
+    return when (step) {
+        TerminalViewModel.DiagnosticStep.OK -> Color(0xFF4CAF50)
+        TerminalViewModel.DiagnosticStep.PENDING -> Color(0xFFFFB74D)
+        TerminalViewModel.DiagnosticStep.FAILED -> Color(0xFFE57373)
     }
 }
 

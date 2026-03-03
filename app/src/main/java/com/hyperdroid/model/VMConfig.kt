@@ -12,6 +12,7 @@ data class VMConfig(
     val cpuCores: Int = 2,
     val memoryMB: Int = 2048,
     val diskSizeGB: Int = 16,
+    val llmPerformanceMode: Boolean = false,
     val enableNetworking: Boolean = true,
     val status: VMStatus = VMStatus.STOPPED,
     val createdAt: Long = System.currentTimeMillis(),

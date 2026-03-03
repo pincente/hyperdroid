@@ -130,6 +130,23 @@ fun CreateVMScreen(
 
             Spacer(modifier = Modifier.height(20.dp))
 
+            // Performance profile
+            SectionLabel(stringResource(R.string.create_vm_performance_profile))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = uiState.performanceProfile == CreateVMViewModel.PerformanceProfile.BALANCED,
+                    onClick = viewModel::applyBalancedPreset,
+                    label = { Text(stringResource(R.string.create_vm_profile_balanced)) }
+                )
+                FilterChip(
+                    selected = uiState.performanceProfile == CreateVMViewModel.PerformanceProfile.LLM_INFERENCE,
+                    onClick = viewModel::applyLlmPreset,
+                    label = { Text(stringResource(R.string.create_vm_profile_llm)) }
+                )
+            }
+
+            Spacer(modifier = Modifier.height(20.dp))
+
             // CPU Cores
             SectionLabel(stringResource(R.string.create_vm_cpu_cores, uiState.cpuCores))
             Slider(
@@ -189,6 +206,15 @@ fun CreateVMScreen(
                 enabled = uiState.name.isNotBlank() && !uiState.isSaving
             ) {
                 Text(stringResource(R.string.create_vm_button))
+            }
+
+            uiState.saveError?.let { saveError ->
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = saveError,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
             }
 
             Spacer(modifier = Modifier.height(16.dp))

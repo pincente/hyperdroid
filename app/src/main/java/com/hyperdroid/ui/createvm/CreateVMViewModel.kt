@@ -30,17 +30,24 @@ class CreateVMViewModel @Inject constructor(
         private const val TAG = "CreateVMViewModel"
     }
 
+    enum class PerformanceProfile {
+        BALANCED,
+        LLM_INFERENCE
+    }
+
     data class CreateVMUiState(
         val name: String = "",
         val osType: OSType = OSType.DEBIAN,
         val cpuCores: Int = 2,
         val memoryMB: Int = 2048,
         val diskSizeGB: Int = 16,
+        val performanceProfile: PerformanceProfile = PerformanceProfile.BALANCED,
         val enableNetworking: Boolean = true,
         val imageUri: String? = null,
         val imageFileName: String? = null,
         val nameError: String? = null,
         val imageError: String? = null,
+        val saveError: String? = null,
         val isSaving: Boolean = false,
         val isCreated: Boolean = false
     )
@@ -52,7 +59,8 @@ class CreateVMViewModel @Inject constructor(
         _uiState.update {
             it.copy(
                 name = name.take(30),
-                nameError = null
+                nameError = null,
+                saveError = null
             )
         }
     }
@@ -73,16 +81,50 @@ class CreateVMViewModel @Inject constructor(
         _uiState.update { it.copy(diskSizeGB = gb.coerceIn(4, 128)) }
     }
 
+    fun applyBalancedPreset() {
+        _uiState.update {
+            it.copy(
+                cpuCores = 4,
+                memoryMB = 4096,
+                performanceProfile = PerformanceProfile.BALANCED
+            )
+        }
+    }
+
+    fun applyLlmPreset() {
+        _uiState.update {
+            it.copy(
+                cpuCores = 8,
+                memoryMB = 6144,
+                performanceProfile = PerformanceProfile.LLM_INFERENCE
+            )
+        }
+    }
+
     fun updateNetworking(enabled: Boolean) {
         _uiState.update { it.copy(enableNetworking = enabled) }
     }
 
     fun updateImageUri(uri: String?, fileName: String?) {
-        _uiState.update { it.copy(imageUri = uri, imageFileName = fileName, imageError = null) }
+        _uiState.update {
+            it.copy(
+                imageUri = uri,
+                imageFileName = fileName,
+                imageError = null,
+                saveError = null
+            )
+        }
     }
 
     fun clearImage() {
-        _uiState.update { it.copy(imageUri = null, imageFileName = null, imageError = null) }
+        _uiState.update {
+            it.copy(
+                imageUri = null,
+                imageFileName = null,
+                imageError = null,
+                saveError = null
+            )
+        }
     }
 
     fun createVM() {
@@ -96,32 +138,69 @@ class CreateVMViewModel @Inject constructor(
             return
         }
 
-        _uiState.update { it.copy(isSaving = true) }
+        _uiState.update {
+            it.copy(
+                isSaving = true,
+                saveError = null
+            )
+        }
 
         viewModelScope.launch {
-            // If user selected an image, copy it to app storage for AVF access
-            val realImagePath = state.imageUri?.let { uriString ->
-                copyImageToAppStorage(uriString, state.imageFileName ?: "disk.img")
-            }
-
-            if (state.imageUri != null && realImagePath == null) {
-                _uiState.update {
-                    it.copy(isSaving = false, imageError = "Failed to copy image file")
+            try {
+                // If user selected an image, copy it to app storage for AVF access
+                val realImagePath = state.imageUri?.let { uriString ->
+                    copyImageToAppStorage(uriString, state.imageFileName ?: "disk.img")
                 }
-                return@launch
-            }
 
-            val config = VMConfig(
-                name = state.name.trim(),
-                osType = state.osType,
-                cpuCores = state.cpuCores,
-                memoryMB = state.memoryMB,
-                diskSizeGB = state.diskSizeGB,
-                enableNetworking = state.enableNetworking,
-                imagePath = realImagePath
-            )
-            vmRepository.insertVM(config)
-            _uiState.update { it.copy(isSaving = false, isCreated = true) }
+                if (state.imageUri != null && realImagePath == null) {
+                    _uiState.update {
+                        it.copy(
+                            isSaving = false,
+                            imageError = "Failed to copy image file"
+                        )
+                    }
+                    return@launch
+                }
+
+                val config = VMConfig(
+                    name = state.name.trim(),
+                    osType = state.osType,
+                    cpuCores = state.cpuCores,
+                    memoryMB = state.memoryMB,
+                    diskSizeGB = state.diskSizeGB,
+                    llmPerformanceMode = state.performanceProfile == PerformanceProfile.LLM_INFERENCE,
+                    enableNetworking = state.enableNetworking,
+                    imagePath = realImagePath
+                )
+
+                vmRepository.insertVM(config)
+
+                val persisted = vmRepository.getVMById(config.id)
+                if (persisted == null) {
+                    _uiState.update {
+                        it.copy(
+                            isSaving = false,
+                            saveError = "Failed to verify VM creation"
+                        )
+                    }
+                    return@launch
+                }
+
+                _uiState.update {
+                    it.copy(
+                        isSaving = false,
+                        isCreated = true
+                    )
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to create VM", e)
+                _uiState.update {
+                    it.copy(
+                        isSaving = false,
+                        saveError = e.message ?: "Failed to create VM"
+                    )
+                }
+            }
         }
     }
 

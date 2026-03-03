@@ -42,6 +42,7 @@ class HomeViewModel @Inject constructor(
     // One-shot error events for Snackbar
     private val _errorEvents = MutableSharedFlow<String>()
     val errorEvents: SharedFlow<String> = _errorEvents.asSharedFlow()
+    private val avfStatus = avfChecker.checkAVFSupport()
 
     init {
         permissionManager.refreshStatus()
@@ -58,16 +59,20 @@ class HomeViewModel @Inject constructor(
     val uiState: StateFlow<HomeUiState> = combine(
         vmRepository.getAllVMs(),
         permissionManager.status,
-        vmEngine.lastErrors
-    ) { vms, permStatus, errors ->
+        vmEngine.lastErrors,
+        vmEngine.vmStatuses
+    ) { vms, permStatus, errors, runtimeStatuses ->
+        val mergedVMs = vms.map { vm ->
+            vm.copy(status = runtimeStatuses[vm.id] ?: vm.status)
+        }
         HomeUiState(
-            vms = vms,
+            vms = mergedVMs,
             permissionStatus = permStatus,
-            avfStatus = avfChecker.checkAVFSupport(),
+            avfStatus = avfStatus,
             vmErrors = errors,
             isLoading = false
         )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), HomeUiState())
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, HomeUiState(avfStatus = avfStatus))
 
     fun startVM(id: String) {
         viewModelScope.launch {
