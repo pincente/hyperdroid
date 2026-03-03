@@ -1,5 +1,7 @@
 package com.hyperdroid.ui.terminal
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -22,6 +24,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -41,6 +45,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -64,8 +69,22 @@ fun TerminalScreen(
     onNavigateBack: () -> Unit,
     viewModel: TerminalViewModel = hiltViewModel()
 ) {
+    val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
+    val modelPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Exception) { }
+            viewModel.uploadModel(uri)
+        }
+    }
 
     // Auto-scroll to bottom when new output arrives
     LaunchedEffect(uiState.outputLines.size) {
@@ -126,6 +145,17 @@ fun TerminalScreen(
                 .background(Color(0xFF1E1E1E))
         ) {
             StartupDiagnosticsPanel(uiState = uiState)
+            NativeLlmPanel(
+                uiState = uiState,
+                onModelPathChanged = viewModel::updateModelPath,
+                onInstall = viewModel::installLlamaCpp,
+                onUpload = { modelPicker.launch(arrayOf("*/*")) },
+                onStartServer = viewModel::startLlamaServer,
+                onStopServer = viewModel::stopLlamaServer,
+                onSmokeTest = viewModel::runLlamaSmokeTest,
+                onBenchmark = viewModel::runLlamaBenchmark,
+                onRefresh = viewModel::refreshNativeLlmStatus
+            )
 
             // Console output
             LazyColumn(
@@ -154,6 +184,135 @@ fun TerminalScreen(
                 onSendRawBytes = viewModel::sendRawBytes,
                 enabled = uiState.isConnected
             )
+        }
+    }
+}
+
+@Composable
+private fun NativeLlmPanel(
+    uiState: TerminalViewModel.TerminalUiState,
+    onModelPathChanged: (String) -> Unit,
+    onInstall: () -> Unit,
+    onUpload: () -> Unit,
+    onStartServer: () -> Unit,
+    onStopServer: () -> Unit,
+    onSmokeTest: () -> Unit,
+    onBenchmark: () -> Unit,
+    onRefresh: () -> Unit
+) {
+    var modelPathInput by remember(uiState.nativeLlm.modelPath) {
+        mutableStateOf(uiState.nativeLlm.modelPath)
+    }
+    val isConnected = uiState.isConnected
+    val busy = uiState.nativeLlm.isBusy
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF202124))
+    ) {
+        Column(modifier = Modifier.padding(10.dp)) {
+            Text(
+                text = "VM Native LLM",
+                style = MaterialTheme.typography.labelLarge,
+                color = Color(0xFFB0B0B0)
+            )
+            Text(
+                text = "Readiness: ${uiState.nativeLlm.readiness.name} | Server: ${if (uiState.nativeLlm.serverRunning) "RUNNING" else "STOPPED"}",
+                style = TextStyle(
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    color = Color(0xFF9E9E9E)
+                ),
+                modifier = Modifier.padding(top = 2.dp)
+            )
+            uiState.nativeLlm.statusMessage?.let {
+                Text(
+                    text = it,
+                    style = TextStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        color = Color(0xFF8B8B8B)
+                    ),
+                    modifier = Modifier.padding(top = 2.dp)
+                )
+            }
+            uiState.nativeLlm.uploadProgressPercent?.let {
+                Text(
+                    text = "Upload: $it%",
+                    style = TextStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        color = Color(0xFFFFB74D)
+                    ),
+                    modifier = Modifier.padding(top = 2.dp)
+                )
+            }
+            uiState.nativeLlm.lastBenchTokensPerSec?.let { tps ->
+                Text(
+                    text = "Last bench: ${"%.2f".format(tps)} tok/s",
+                    style = TextStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        color = Color(0xFF81C784)
+                    ),
+                    modifier = Modifier.padding(top = 2.dp)
+                )
+            }
+
+            OutlinedTextField(
+                value = modelPathInput,
+                onValueChange = { modelPathInput = it },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp),
+                label = { Text("Model path in VM") },
+                singleLine = true,
+                enabled = isConnected && !busy
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Button(
+                    onClick = { onModelPathChanged(modelPathInput) },
+                    enabled = isConnected && !busy
+                ) { Text("Save Path") }
+                Button(
+                    onClick = onRefresh,
+                    enabled = isConnected && !busy
+                ) { Text("Refresh") }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Button(onClick = onInstall, enabled = isConnected && !busy) { Text("Install") }
+                Button(onClick = onUpload, enabled = isConnected && !busy) { Text("Upload GGUF") }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Button(onClick = onStartServer, enabled = isConnected && !busy) { Text("Start Server") }
+                Button(onClick = onStopServer, enabled = isConnected && !busy) { Text("Stop Server") }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Button(onClick = onSmokeTest, enabled = isConnected && !busy) { Text("Smoke Test") }
+                Button(onClick = onBenchmark, enabled = isConnected && !busy) { Text("Benchmark") }
+            }
         }
     }
 }

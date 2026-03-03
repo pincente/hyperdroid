@@ -13,6 +13,7 @@ HyperDroid leverages Android's built-in virtualization support (crosvm + KVM) th
 - **VM Creation** -- Configure name, CPU cores (1-8), RAM (512-8192 MB), disk size (4-128 GB), and networking
 - **VM Lifecycle** -- Start, stop, and delete virtual machines with real-time status tracking
 - **SSH Terminal** -- Built-in terminal with automatic SSH connection to running VMs (auto-discovers VM IP via network scan)
+- **VM Native llama.cpp Controls** -- Install `llama.cpp` in-guest, upload GGUF models, start/stop `llama-server`, run smoke tests, and benchmark throughput from the Terminal screen
 - **Shortcut Key Bar** -- Scrollable bar with Ctrl, ^C, ^D, ^Z, ^L, Esc, Tab, arrow keys, and special characters (/, -, |, ~, _, .)
 - **Ctrl Combo Mode** -- Tap Ctrl then type any letter to send control characters
 - **Foreground Service** -- Keeps VMs running in the background with an ongoing notification
@@ -183,6 +184,18 @@ The terminal includes a shortcut bar for keys that are difficult to type on mobi
 | **Tab** | Tab completion |
 | **Arrow keys** | Command history / cursor movement |
 | **/ - \| ~ _ .** | Insert character at cursor |
+
+## VM Native LLM Workflow
+
+From **Terminal > VM Native LLM**:
+
+1. Tap **Install** to build `llama.cpp` in the VM (logs are written to `/var/log/hyperdroid-llama-install.log`).
+2. Tap **Upload GGUF** and choose your model file.
+3. (Optional) adjust **Model path in VM** and save it.
+4. Tap **Start Server** to launch `llama-server`.
+5. Tap **Smoke Test** and **Benchmark** to verify health/performance.
+
+The app launches `llama-server` on `0.0.0.0:8080` inside the VM so Tailscale (running in the VM) can expose it directly.
 
 ## Project Structure
 
