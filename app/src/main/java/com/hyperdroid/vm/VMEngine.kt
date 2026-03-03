@@ -48,6 +48,8 @@ class VMEngine @Inject constructor(
 
     // VM name-to-id mapping (AVF uses string names, we use UUIDs)
     private val vmNameMap = ConcurrentHashMap<String, String>()
+    @Volatile private var arpLookupDisabled: Boolean = false
+    @Volatile private var cachedVmIp: String? = null
 
     private val _vmStatuses = MutableStateFlow<Map<String, VMStatus>>(emptyMap())
     val vmStatuses: StateFlow<Map<String, VMStatus>> = _vmStatuses.asStateFlow()
@@ -112,9 +114,11 @@ class VMEngine @Inject constructor(
 
     fun createAndStartVM(config: VMConfig): Result<Unit> {
         _lastErrors.update { it - config.id }
+        cachedVmIp = null
 
         return try {
             val vmm = getVMM() ?: return failWithError(config.id, "VirtualMachineManager not available")
+            Log.i(TAG, "Supported OS list (runtime): ${getSupportedOSList()}")
 
             val avfConfig = buildVMConfig(config)
                 ?: return failWithError(config.id,
@@ -174,6 +178,7 @@ class VMEngine @Inject constructor(
 
             runningVMs.remove(id)
             updateStatus(id, VMStatus.STOPPED)
+            cachedVmIp = null
 
             Log.i(TAG, "VM stopped: $id")
             Result.success(Unit)
@@ -205,6 +210,7 @@ class VMEngine @Inject constructor(
             runningVMs.remove(id)
             _vmStatuses.update { it - id }
             _lastErrors.update { it - id }
+            cachedVmIp = null
 
             Log.i(TAG, "VM deleted: $id")
             Result.success(Unit)
@@ -215,7 +221,11 @@ class VMEngine @Inject constructor(
     }
 
     fun getConsoleOutput(id: String): ParcelFileDescriptor? {
-        val vm = runningVMs[id] ?: return null
+        val vm = runningVMs[id]
+        if (vm == null) {
+            Log.d(TAG, "getConsoleOutput: VM $id not found in running map. Keys=${runningVMs.keys}")
+            return null
+        }
         return try {
             reflectCall(vm, "getConsoleOutput") as? ParcelFileDescriptor
         } catch (e: Exception) {
@@ -225,7 +235,11 @@ class VMEngine @Inject constructor(
     }
 
     fun getConsoleInput(id: String): ParcelFileDescriptor? {
-        val vm = runningVMs[id] ?: return null
+        val vm = runningVMs[id]
+        if (vm == null) {
+            Log.d(TAG, "getConsoleInput: VM $id not found in running map. Keys=${runningVMs.keys}")
+            return null
+        }
         return try {
             reflectCall(vm, "getConsoleInput") as? ParcelFileDescriptor
         } catch (e: Exception) {
@@ -240,22 +254,7 @@ class VMEngine @Inject constructor(
      */
     fun discoverVMIp(): String? {
         try {
-            // Find the AVF tap interface and its host IP
-            val interfaces = java.net.NetworkInterface.getNetworkInterfaces() ?: return null
-            var hostIp: String? = null
-
-            for (iface in interfaces) {
-                if (iface.name == "avf_tap_fixed") {
-                    for (addr in iface.inetAddresses) {
-                        if (addr is java.net.Inet4Address) {
-                            hostIp = addr.hostAddress
-                            break
-                        }
-                    }
-                    break
-                }
-            }
-
+            val hostIp = getHostAvfIp()
             if (hostIp == null) {
                 Log.d(TAG, "avf_tap_fixed interface not found")
                 return null
@@ -263,36 +262,123 @@ class VMEngine @Inject constructor(
 
             val prefix = hostIp.substringBeforeLast(".")
             val hostOctet = hostIp.substringAfterLast(".").toIntOrNull() ?: return null
-            Log.d(TAG, "AVF host IP: $hostIp, scanning $prefix.0/24 for SSH")
 
-            // Parallel scan: try TCP connect to port 22 on all IPs in /24
-            val result = java.util.concurrent.atomic.AtomicReference<String?>(null)
-            val latch = java.util.concurrent.CountDownLatch(253)
-            val executor = java.util.concurrent.Executors.newFixedThreadPool(32)
-
-            for (octet in 1..254) {
-                if (octet == hostOctet) { latch.countDown(); continue }
-                val candidateIp = "$prefix.$octet"
-                executor.submit {
-                    try {
-                        val socket = java.net.Socket()
-                        socket.connect(java.net.InetSocketAddress(candidateIp, 22), 150)
-                        socket.close()
-                        result.compareAndSet(null, candidateIp)
-                        Log.i(TAG, "Discovered VM IP: $candidateIp (SSH open)")
-                    } catch (_: Exception) { }
-                    finally { latch.countDown() }
+            // Fastest path: reuse last discovered address while it remains reachable.
+            cachedVmIp?.let { cached ->
+                if (cached != hostIp && isVmHostReachable(cached)) {
+                    return cached
                 }
             }
 
-            // Wait max 3 seconds for scan to complete
-            latch.await(3, java.util.concurrent.TimeUnit.SECONDS)
-            executor.shutdownNow()
+            // HyperDroid cloud-init defaults guest to x.x.x.2 on AVF subnet.
+            val preferredCandidates = listOf(
+                "$prefix.2",
+                "$prefix.3",
+                "$prefix.10",
+                "$prefix.100"
+            )
+            for (candidate in preferredCandidates) {
+                if (candidate == hostIp) continue
+                if (isVmHostReachable(candidate)) {
+                    cachedVmIp = candidate
+                    Log.i(TAG, "Discovered VM IP from preferred candidates: $candidate")
+                    return candidate
+                }
+            }
 
-            return result.get()
+            // Fast path: use ARP neighbors on avf_tap_fixed (works even before SSH is up).
+            if (!arpLookupDisabled) {
+                when (val arpReadResult = readArpNeighborsForAvfTap()) {
+                    is ArpReadResult.Neighbors -> {
+                        val arpNeighbor = arpReadResult.ips
+                            .firstOrNull { it.startsWith("$prefix.") && it != hostIp }
+                        if (arpNeighbor != null) {
+                            cachedVmIp = arpNeighbor
+                            Log.i(TAG, "Discovered VM IP from ARP: $arpNeighbor")
+                            return arpNeighbor
+                        }
+                    }
+                    ArpReadResult.PermissionDenied -> {
+                        arpLookupDisabled = true
+                        Log.i(TAG, "Disabling ARP-based discovery (permission denied)")
+                    }
+                }
+            }
+
+            Log.d(
+                TAG,
+                "AVF host IP: $hostIp, preferred/ARP discovery unresolved (host octet=$hostOctet)"
+            )
+            return null
         } catch (e: Exception) {
             Log.d(TAG, "VM IP discovery failed: ${e.message}")
             return null
+        }
+    }
+
+    private fun isVmHostReachable(ip: String): Boolean {
+        return try {
+            java.net.Socket().use { socket ->
+                socket.connect(java.net.InetSocketAddress(ip, 22), 200)
+                true
+            }
+        } catch (e: java.net.ConnectException) {
+            // Connection refused still confirms a live host at this IP.
+            e.message?.contains("refused", ignoreCase = true) == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private sealed interface ArpReadResult {
+        data class Neighbors(val ips: List<String>) : ArpReadResult
+        data object PermissionDenied : ArpReadResult
+    }
+
+    private fun readArpNeighborsForAvfTap(): ArpReadResult {
+        return try {
+            val arpFile = java.io.File("/proc/net/arp")
+            if (!arpFile.exists()) return ArpReadResult.Neighbors(emptyList())
+
+            val ips = arpFile.readLines()
+                .drop(1)
+                .mapNotNull { line ->
+                    val parts = line.trim().split(Regex("\\s+"))
+                    if (parts.size < 6) return@mapNotNull null
+                    val ip = parts[0]
+                    val flags = parts[2]
+                    val device = parts[5]
+                    if (device != "avf_tap_fixed") return@mapNotNull null
+                    if (flags.equals("0x0", ignoreCase = true)) return@mapNotNull null
+                    ip
+                }
+            ArpReadResult.Neighbors(ips)
+        } catch (e: Exception) {
+            if (e is SecurityException || e.message?.contains("permission denied", ignoreCase = true) == true) {
+                ArpReadResult.PermissionDenied
+            } else {
+                ArpReadResult.Neighbors(emptyList())
+            }
+        }
+    }
+
+    /**
+     * Returns the host-side AVF IPv4 address on avf_tap_fixed, if present.
+     */
+    fun getHostAvfIp(): String? {
+        return try {
+            val interfaces = java.net.NetworkInterface.getNetworkInterfaces() ?: return null
+            for (iface in interfaces) {
+                if (iface.name != "avf_tap_fixed") continue
+                for (addr in iface.inetAddresses) {
+                    if (addr is java.net.Inet4Address) {
+                        return addr.hostAddress
+                    }
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -341,14 +427,33 @@ class VMEngine @Inject constructor(
             tryReflectCall(builder, "setVmOutputCaptured", arrayOf(Boolean::class.java), true)
             tryReflectCall(builder, "setConsoleInputDevice", arrayOf(String::class.java), "ttyS0")
 
-            // CPU topology: try MATCH_HOST first
-            try {
-                val matchHost = vmConfigClass?.getField("CPU_TOPOLOGY_MATCH_HOST")?.getInt(null)
-                if (matchHost != null) {
-                    tryReflectCall(builder, "setCpuTopology", arrayOf(Int::class.java), matchHost)
+            // Prefer explicit CPU count so UI presets map directly to runtime behavior.
+            val numCpuSet = tryReflectCall(
+                builder,
+                "setNumCpus",
+                arrayOf(Int::class.java),
+                config.cpuCores
+            ) != null
+            if (!numCpuSet) {
+                try {
+                    val matchHost = vmConfigClass?.getField("CPU_TOPOLOGY_MATCH_HOST")?.getInt(null)
+                    if (matchHost != null) {
+                        tryReflectCall(
+                            builder,
+                            "setCpuTopology",
+                            arrayOf(Int::class.java),
+                            matchHost
+                        )
+                    }
+                } catch (_: Exception) {
                 }
-            } catch (_: Exception) {
-                tryReflectCall(builder, "setNumCpus", arrayOf(Int::class.java), config.cpuCores)
+            }
+
+            if (config.llmPerformanceMode) {
+                // Best-effort performance hints for CPU-bound workloads (e.g. llama.cpp).
+                // These are optional hidden APIs and may be unavailable on older platform builds.
+                tryReflectCall(builder, "setShouldBoostUclamp", arrayOf(Boolean::class.java), true)
+                tryReflectCall(builder, "setShouldUseHugepages", arrayOf(Boolean::class.java), true)
             }
 
             // Strategy 1: setOs("debian") — Android 16+ named OS
@@ -432,8 +537,8 @@ class VMEngine @Inject constructor(
             }
 
             // Add cloud-init cidata ISO as read-only second disk (enables SSH + root password)
-            val cidataPath = java.io.File(context.filesDir, "vm_images/cidata.iso")
-            if (cidataPath.exists()) {
+            val cidataPath = ensureBundledCidataIso()
+            if (cidataPath != null && cidataPath.exists()) {
                 Log.i(TAG, "Adding cidata disk: ${cidataPath.absolutePath}")
                 tryAddDisk(builder, cidataPath.absolutePath, writable = false)
             }
@@ -446,6 +551,32 @@ class VMEngine @Inject constructor(
             result
         } catch (e: Exception) {
             Log.w(TAG, "Failed to build custom image config: ${extractRootCause(e)}", e)
+            null
+        }
+    }
+
+    private fun ensureBundledCidataIso(): java.io.File? {
+        val vmImagesDir = java.io.File(context.filesDir, "vm_images")
+        if (!vmImagesDir.exists() && !vmImagesDir.mkdirs()) {
+            Log.w(TAG, "Failed to create vm_images directory: ${vmImagesDir.absolutePath}")
+            return null
+        }
+
+        val cidataFile = java.io.File(vmImagesDir, "cidata.iso")
+        if (cidataFile.exists() && cidataFile.canRead() && cidataFile.length() > 0L) {
+            return cidataFile
+        }
+
+        return try {
+            context.assets.open("cidata.iso").use { input ->
+                cidataFile.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+            Log.i(TAG, "Provisioned bundled cidata.iso to ${cidataFile.absolutePath}")
+            cidataFile
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to provision bundled cidata.iso", e)
             null
         }
     }

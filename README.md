@@ -64,7 +64,7 @@ The `vms/` directory contains:
 | File | Size | Description |
 |------|------|-------------|
 | `debian-13-genericcloud-arm64.tar.xz` | 199 MB | Compressed Debian 13 (Trixie) genericcloud ARM64 disk image |
-| `cidata.iso` | 57 KB | Cloud-init NoCloud datasource ISO with SSH + network config |
+| `cidata.iso` | ~900 KB | Cloud-init NoCloud datasource ISO with SSH + network config |
 
 ### Preparing the Image
 
@@ -102,7 +102,8 @@ The included `cidata.iso` contains:
 - `PermitRootLogin yes`
 
 **network-config:**
-- DHCP on all `en*` and `eth*` interfaces (netplan v2)
+- Static guest address `10.207.74.2/24` on `en*` and `eth*`
+- Default route via AVF host bridge `10.207.74.245`
 
 **meta-data:**
 - Instance ID: `hyperdroid-vm-001`
@@ -133,11 +134,25 @@ ethernets:
   id0:
     match:
       name: "en*"
-    dhcp4: true
+    dhcp4: false
+    addresses:
+      - 10.207.74.2/24
+    routes:
+      - to: default
+        via: 10.207.74.245
+    nameservers:
+      addresses: [1.1.1.1, 8.8.8.8]
   id1:
     match:
       name: "eth*"
-    dhcp4: true
+    dhcp4: false
+    addresses:
+      - 10.207.74.2/24
+    routes:
+      - to: default
+        via: 10.207.74.245
+    nameservers:
+      addresses: [1.1.1.1, 8.8.8.8]
 EOF
 
 # Generate ISO (requires genisoimage or mkisofs)
@@ -151,7 +166,7 @@ When you open the Terminal screen for a running VM, HyperDroid:
 
 1. Tries AVF console PFD first (only works on debuggable/eng builds)
 2. Falls back to SSH with automatic VM IP discovery
-3. Scans the AVF network subnet (`avf_tap_fixed` interface) for hosts with SSH port 22 open
+3. Tries deterministic AVF guest candidates first (defaults to `10.207.74.2`), then ARP neighbors on `avf_tap_fixed`
 4. Connects using JSch with credentials: `root` / `hyperdroid`
 5. Opens an interactive xterm PTY (120x40)
 
